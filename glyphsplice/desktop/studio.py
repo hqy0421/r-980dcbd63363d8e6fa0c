@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from glyphsplice.inspection import audit
 from glyphsplice.proofing import vector as export
 from glyphsplice.design import project as model
+from glyphsplice.design import shape_edit
 from glyphsplice.outlines.curves import Contour, add, filled_strips, sub
 from glyphsplice.instances.renderer import Instance
 from glyphsplice.proofing.placement import layout
@@ -49,6 +50,12 @@ class Studio:
         self.left = tk.StringVar(root)
         self.right = tk.StringVar(root)
         self.kern = tk.StringVar(root)
+        # Endpoint locks for the two weight-axis masters.  Session state; the
+        # write-back layer reads them when an intermediate node is dragged.
+        self.lock_vars = {label: tk.BooleanVar(root, False) for label in project.masters}
+        self.edit_hint = tk.StringVar(root, " ")
+        self.editable_contours = None
+        self.view_error = None
         self._build()
         self._install(project, path)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -95,8 +102,16 @@ class Studio:
         selector = ttk.Frame(edit)
         selector.pack(fill="x", pady=(0, 6))
         self.glyph_box = self._selector(selector, "Glyph", self.glyph_key, self.select_glyph)
-        self.master_box = self._selector(selector, "Master", self.master_key, self.select_glyph)
+        self.master_box = self._selector(selector, "Master", self.master_key, self.choose_master)
         ttk.Button(selector, text="Set contour start", command=self.rotate_start).pack(side="right")
+        lockbar = ttk.Frame(edit)
+        lockbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(lockbar, text="Endpoint locks:").pack(side="left", padx=(0, 6))
+        for label in self.project.masters:
+            ttk.Checkbutton(lockbar, text=f"Lock {label}", variable=self.lock_vars[label],
+                            command=self._locks_changed).pack(side="left", padx=(0, 10))
+        ttk.Label(lockbar, textvariable=self.edit_hint, wraplength=360,
+                  justify="left").pack(side="left", fill="x", expand=True)
         self.outline = tk.Canvas(edit, width=470, height=320, background=PAPER,
                                  highlightthickness=1, highlightbackground=GUIDE)
         self.outline.pack(fill="both", expand=True)
@@ -139,7 +154,7 @@ class Studio:
         controls.pack(fill="x")
         ttk.Label(controls, textvariable=self.weight_label).pack(side="left")
         self.scale = ttk.Scale(controls, from_=0, to=1, variable=self.weight,
-                               command=lambda value: self.refresh_proof())
+                               command=lambda value: self.weight_changed())
         self.scale.pack(side="left", padx=8, fill="x", expand=True)
         ttk.Button(controls, text="0%", width=4, command=lambda: self.set_weight(0)).pack(side="left")
         ttk.Button(controls, text="100%", width=5, command=lambda: self.set_weight(1)).pack(side="left")
@@ -373,7 +388,10 @@ class Studio:
         issue = self.issues[int(selected[0])]
         self.glyph_key.set(issue.glyph)
         self.master_key.set(issue.master or self.project.masters[1])
+        self.weight.set(0.0 if self.master_key.get() == self.project.masters[0] else 1.0)
+        self.read_pair()
         self.select_glyph()
+        self.refresh_proof()
         self.status.set(issue.detail)
         for i, contour in enumerate(self.draft.contours):
             if contour.key == issue.item:
@@ -390,6 +408,78 @@ class Studio:
         scale = min(max(1, width - 38) / size, max(1, height - 24) / size)
         return 26, height * .84, scale
 
+    def _outline_view(self):
+        """The contours the outline canvas edits at the current axis position.
+
+        Strictly intermediate weights show the interpolated instance so an
+        existing node can be dragged and written back to the masters.  At
+        0%/100% the canvas edits the selected master draft directly.
+        Returns ``(weight, contours, advance, instance_or_None, error)``.
+        """
+        weight = float(self.weight.get())
+        key = self.glyph_key.get()
+        if 0.0 < weight < 1.0:
+            try:
+                shape = Instance(self.project, weight).resolve(key)
+            except ValueError as error:
+                return weight, self.draft.contours, self.draft.advance, None, str(error)
+            own = tuple(shape.contours[:len(self.draft.contours)])
+            return weight, own, shape.advance, shape, None
+        return weight, self.draft.contours, self.draft.advance, None, None
+
+    def _lock_labels(self):
+        return tuple(label for label in self.project.masters if self.lock_vars[label].get())
+
+    def set_endpoint_lock(self, label, locked):
+        """Set an endpoint lock from tests or another desk."""
+        if label not in self.lock_vars:
+            raise ValueError(f"Unknown master endpoint: {label}")
+        self.lock_vars[label].set(bool(locked))
+        self._locks_changed()
+
+    def endpoint_locks(self):
+        return self._lock_labels()
+
+    def edit_intermediate_node(self, glyph_key, contour_key, node_key, weight, target,
+                               locks=None):
+        """Apply the same constrained drag as the canvas gesture and refresh.
+
+        ``locks`` defaults to the editor's endpoint-lock checkboxes.  This is
+        the scriptable entry point for the intermediate-shape correction.
+        """
+        if locks is None:
+            locks = self._lock_labels()
+        outcome = shape_edit.drag_node(self.project, glyph_key, contour_key,
+                                       node_key, weight, target, locks)
+        self.changed(outcome.message)
+        return outcome
+
+    def _locks_changed(self):
+        locked = self._lock_labels()
+        if len(locked) == 2:
+            self.status.set("Both endpoint locks are on: dragging an intermediate node will be refused.")
+        elif locked:
+            self.status.set(f"{locked[0]} endpoint locked: its glyph stays fixed while the other "
+                            "endpoint absorbs intermediate drags.")
+        else:
+            self.status.set("Endpoint locks off: an intermediate drag writes the matching offset to both masters.")
+        self.draw_outline()
+
+    def _edit_context_text(self, weight, error):
+        glyph = self.glyph_key.get()
+        locked = self._lock_labels()
+        if error is not None:
+            return f"{glyph} · {weight:.0%} instance unavailable: {error}"
+        if 0.0 < weight < 1.0:
+            if len(locked) == 2:
+                locks = " · both endpoints locked (drag refused)"
+            elif locked:
+                locks = f" · {locked[0]} locked"
+            else:
+                locks = " · drag a node (both endpoints write back)"
+            return f"{glyph} · weight {weight:.0%} instance{locks}"
+        return f"{glyph} · {self.master_key.get()} master · drag a node or handle"
+
     def draw_outline(self):
         canvas = self.outline
         canvas.delete("all")
@@ -399,22 +489,35 @@ class Studio:
         def screen(point):
             return ox + point[0] * scale, oy - point[1] * scale
 
+        weight, view_contours, advance_value, instance_shape, view_error = self._outline_view()
+        self.view_error = view_error
+        self.editable_contours = view_contours
+        context = self._edit_context_text(weight, view_error)
+        self.edit_hint.set(context)
+
         right = canvas.winfo_width()
         for pos in (0, self.project.units * .7):
             y = screen((0, pos))[1]
             canvas.create_line(0, y, right, y, fill=GUIDE, dash=(3, 4))
-        advance = screen((self.draft.advance, 0))[0]
+        advance = screen((advance_value, 0))[0]
         canvas.create_line(ox, 0, ox, canvas.winfo_height(), fill=GUIDE)
         canvas.create_line(advance, 0, advance, canvas.winfo_height(), fill=TEAL, dash=(3, 4))
-        endpoint = self.project.masters.index(self.master_key.get())
-        try:
-            shape = Instance(self.project, endpoint).resolve(self.glyph_key.get())
-            for contour in shape.contours[len(self.draft.contours):]:
-                self._draw_ring(canvas, [screen(p) for p in contour.polyline()], "#94a7a0", dash=(4, 3))
-        except ValueError:
-            pass
 
-        for i, contour in enumerate(self.draft.contours):
+        # Component rings contributed by the resolved instance stay ghosts;
+        # the owner's own contours are the draggable node set.
+        if instance_shape is not None:
+            extra = instance_shape.contours[len(self.draft.contours):]
+        else:
+            endpoint = self.project.masters.index(self.master_key.get())
+            try:
+                endpoint_shape = Instance(self.project, endpoint).resolve(self.glyph_key.get())
+                extra = endpoint_shape.contours[len(self.draft.contours):]
+            except ValueError:
+                extra = ()
+        for contour in extra:
+            self._draw_ring(canvas, [screen(p) for p in contour.polyline()], "#94a7a0", dash=(4, 3))
+
+        for i, contour in enumerate(view_contours):
             self._draw_ring(canvas, [screen(p) for p in contour.polyline()], INK)
             for j, node in enumerate(contour.nodes):
                 identity = ("node", i, j)
@@ -442,6 +545,10 @@ class Studio:
             canvas.create_text(x + 9, y - 8, anchor="w", text=key, fill=INK)
             self.handles[("anchor", key, "")] = (x, y)
 
+        context_color = ALERT if view_error is not None or len(self._lock_labels()) == 2 else TEAL
+        canvas.create_text(8, 6, anchor="nw", text=context, fill=context_color,
+                           font=("TkDefaultFont", 9), tags=("context",))
+
     @staticmethod
     def _draw_ring(canvas, ring, color, **style):
         if ring:
@@ -464,7 +571,8 @@ class Studio:
             self.read_anchor()
             label = identity[1]
         else:
-            contour = self.draft.contours[identity[1]]
+            contours = self.editable_contours or self.draft.contours
+            contour = contours[identity[1]]
             label = f"{contour.key} / {contour.nodes[identity[2]].key}"
         self.selection.configure(text=f"{identity[0].capitalize()} · {label}")
         self.drag = event.x, event.y
@@ -489,23 +597,113 @@ class Studio:
         kind, i, j = self.point
         try:
             if kind == "anchor":
-                self.draft.anchors[i] = model.point(list(to))
-                self.read_anchor()
+                message = self._commit_anchor_drag(i, to)
+            elif 0.0 < float(self.weight.get()) < 1.0:
+                message = self._commit_instance_drag(kind, i, j, to)
             else:
-                contour = self.draft.contours[i]
-                nodes = list(contour.nodes)
-                field = "point" if kind == "node" else kind
-                value = to if field == "point" else sub(to, nodes[j].point)
-                nodes[j] = replace(nodes[j], **{field: model.point(list(value))})
-                self.draft.contours[i] = Contour(contour.key, tuple(nodes))
+                message = self._commit_master_drag(kind, i, j, to)
+        except shape_edit.ShapeEditError as error:
+            self._refuse_drag(error)
+            return
         except ValueError as error:
             self.status.set(str(error))
             return
-        self.changed(f"Moved {kind}")
+        self.changed(message)
+
+    def _locked_draft(self):
+        label = self.master_key.get()
+        return self.lock_vars[label].get()
+
+    def _commit_anchor_drag(self, key, to):
+        if self._locked_draft():
+            raise shape_edit.ShapeEditError(
+                f"The {self.master_key.get()} endpoint is locked, so its anchors cannot move. "
+                "Unlock it first; the anchor was kept.", "endpoint-locked")
+        self.draft.anchors[key] = model.point(list(to))
+        self.read_anchor()
+        return "Moved anchor"
+
+    def _commit_master_drag(self, kind, i, j, to):
+        if self._locked_draft():
+            raise shape_edit.ShapeEditError(
+                f"The {self.master_key.get()} endpoint is locked, so its glyph cannot move. "
+                "Unlock it first; the outline was kept unchanged.", "endpoint-locked")
+        contour = self.draft.contours[i]
+        nodes = list(contour.nodes)
+        field = "point" if kind == "node" else kind
+        value = to if field == "point" else sub(to, nodes[j].point)
+        nodes[j] = replace(nodes[j], **{field: model.point(list(value))})
+        self.draft.contours[i] = Contour(contour.key, tuple(nodes))
+        return f"Moved {kind} in the {self.master_key.get()} master"
+
+    def _commit_instance_drag(self, kind, i, j, to):
+        weight = float(self.weight.get())
+        if self.view_error is not None:
+            raise shape_edit.ShapeEditError(
+                f"The {weight:.0%} instance cannot be edited ({self.view_error}); "
+                "resolve the outline issues first. The original was kept.",
+                "instance-unavailable")
+        draft_contours = self.draft.contours
+        if (self.editable_contours is None or i >= len(self.editable_contours)
+                or i >= len(draft_contours) or j >= len(draft_contours[i].nodes)):
+            raise shape_edit.ShapeEditError(
+                "The dragged node is not part of the glyph's own contours; component "
+                "rings are edited through their source glyph.", "identity")
+        contour_key = draft_contours[i].key
+        node_key = draft_contours[i].nodes[j].key
+        locks = self._lock_labels()
+        if kind == "node":
+            outcome = shape_edit.drag_node(self.project, self.glyph_key.get(),
+                                           contour_key, node_key, weight, to, locks)
+        else:
+            # Handle drops are absolute control-point positions; the write-back
+            # API wants the node-relative control vector of the instance.
+            view_node = self.editable_contours[i].nodes[j]
+            vector_target = sub(to, view_node.point)
+            outcome = shape_edit.drag_handle(self.project, self.glyph_key.get(),
+                                             contour_key, node_key, kind, weight,
+                                             vector_target, locks)
+        return outcome.message
+
+    def _refuse_drag(self, error):
+        # No modal dialog: scripted and interactive users both get the reason
+        # in the status bar and the selection line, and the model guarantees
+        # the project (and therefore the drawn outline) is untouched.
+        self.status.set(str(error))
+        self.selection.configure(text=f"Not applied: {error}")
+        self.draw_outline()
+
+    def choose_master(self, event=None):
+        # The Master box names a weight endpoint; move the axis to that end
+        # and run the full master-panel refresh (advance, anchors, components).
+        label = self.master_key.get()
+        self.weight.set(0.0 if label == self.project.masters[0] else 1.0)
+        self.select_glyph()
+        self.refresh_proof()
+
+    def weight_changed(self, value=None):
+        weight = float(self.weight.get())
+        if weight <= 0.0:
+            self.weight.set(0.0)
+            endpoint = self.project.masters[0]
+        elif weight >= 1.0:
+            self.weight.set(1.0)
+            endpoint = self.project.masters[1]
+        else:
+            endpoint = None
+        if endpoint is not None and self.master_key.get() != endpoint:
+            # Reaching an end of the axis activates that endpoint master, so
+            # refresh every master-bound panel instead of only the kern value.
+            self.master_key.set(endpoint)
+            self.select_glyph()
+        else:
+            self.read_pair()
+            self.draw_outline()
+        self.refresh_proof()
 
     def set_weight(self, value):
-        self.weight.set(value)
-        self.refresh_proof()
+        self.weight.set(float(value))
+        self.weight_changed()
 
     def specimen_changed(self, event=None):
         if not self.specimen.edit_modified():
